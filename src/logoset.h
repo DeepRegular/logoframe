@@ -97,6 +97,8 @@ typedef struct {
 	long     num_local;				/* エリア検出ローカルエリア数 */
 	short    scale_area2;			/* エリア検出時のロゴエリア輝度 */
 	LOGO_PARAMAREAREC area[LOGO_AREANUM];		/* エリア検出で使用するエリア情報 */
+
+	struct LOGO_FASTREC *fast;		/* AVX2版の計算用データ（NULLの時は元の処理） */
 } LOGO_PARAMREC;
 
 

@@ -1,5 +1,6 @@
 PROGRAM := logoframe
-OBJS := logoframe.o logo_generator.o logoframe_det.o logoframe_mul.o
+OBJS := logoframe.o logo_generator.o logoframe_det.o logoframe_mul.o \
+	logoframe_fast.o parallel.o
 
 CXX ?= g++
 AR ?= ar
@@ -175,6 +176,17 @@ endif
 
 logo_generator.o: logo_generator.cpp logo_generator.h video_source.h logo.h
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $<
+
+parallel.o: parallel.cpp parallel.h logoset.h logoset_mul.h
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $<
+
+# float の除算が正確に丸められることを使うので -ffast-math を外す
+logoframe_fast.o: logoframe_fast.c logoframe_fast.h logoset.h
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -fno-fast-math -c $<
+
+logoframe.o: parallel.h logoset.h logoset_mul.h
+logoframe_det.o: logoframe_fast.h logoset.h
+logoframe_mul.o: logoset.h logoset_mul.h
 
 .c.o:
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $<

@@ -11,6 +11,7 @@ typedef unsigned char BYTE;
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <stddef.h>
 #include <string.h>
 #ifdef _WIN32
 #include <io.h>
@@ -19,6 +20,7 @@ typedef unsigned char BYTE;
 #include <stdint.h>
 #include "logo.h"
 #include "logoset.h"
+#include "logoframe_fast.h"
 
 //--- 透過ロゴ変換式 ---
 #define ConvLogo(d,dp_y,y)    (((d) * (LOGO_MAX_DP - (dp_y)) + (y) * (dp_y) + LOGO_MAX_DP/2) / LOGO_MAX_DP)
@@ -38,6 +40,7 @@ void LogoInit(LOGO_DATASET *pl){
 	pl->paramdat.dif_y_col = NULL;
 	pl->paramdat.dif_y_row = NULL;
 	pl->paramdat.area_y    = NULL;
+	pl->paramdat.fast      = NULL;
 	pl->framedat.rate_logoon = NULL;
 	pl->framedat.rate_fade = NULL;
 	pl->framedat.flag_nosample = NULL;
@@ -87,6 +90,8 @@ void LogoFree_read(LOGO_DATASET *pl){
 		free(pl->paramdat.dif_y_row);
 	if (pl->paramdat.area_y)
 		free(pl->paramdat.area_y);
+	LogoFast_free(pl->paramdat.fast);
+	pl->paramdat.fast = NULL;
 
 	pl->readdat.ptr = NULL;
 }
@@ -1223,6 +1228,9 @@ int LogoRead(const char *logofname, LOGO_DATASET *pl){
 	if (ret == 0){
 		ret = LogoSet_revparam(plogot, plogop);
 	}
+	if (ret == 0){
+		plogop->fast = LogoFast_create(plogop);
+	}
 
 	return ret;
 }
@@ -1280,7 +1288,7 @@ int LogoFrameInit(LOGO_DATASET *pl, long num_frames){
 // １画像−変数初期化
 // ロゴ検出計算領域の初期化
 //---------------------------------------------------------------------
-void LogoCalc_clear(LOGO_CALCREC *plogoc, short num_fadein, short num_fadeout){
+void LogoCalc_clear(LOGO_CALCREC *plogoc, short num_fadein, short num_fadeout, bool clear_hista){
 //	int i;
 	int num_fade;
 
@@ -1315,7 +1323,19 @@ void LogoCalc_clear(LOGO_CALCREC *plogoc, short num_fadein, short num_fadeout){
 //	}
 //	plogoc->num_hista_off = 0;
 //	plogoc->num_hista_on  = 0;
-	memset(plogoc, 0 , sizeof(LOGO_CALCREC));
+	// エリア検出のヒストグラムは大きいので、AVX2版では使う時だけ消去する
+	if (clear_hista){
+		memset(plogoc, 0 , sizeof(LOGO_CALCREC));
+	}
+	else{
+		memset(plogoc, 0 , offsetof(LOGO_CALCREC, area));
+		for(int i=0; i<LOGO_AREANUM; i++){
+			memset(&(plogoc->area[i].num_hista_off), 0,
+				sizeof(LOGO_CALCAREAREC) - offsetof(LOGO_CALCAREAREC, num_hista_off));
+		}
+		plogoc->rate_areaavg_t = 0;
+		plogoc->sum_areanum_t  = 0;
+	}
 
 	//--- set for fade histogram ---
 	if (num_fadein >= num_fadeout){
@@ -2695,6 +2715,38 @@ void LogoCalc_savedata(LOGO_FRAMEREC *plogof, LOGO_CALCREC *plogoc1, LOGO_CALCRE
 	}
 }
 
+//---------------------------------------------------------------------
+// １画像−演算から集計まで（AVX2版）
+// エリア検出の入力はエッジ検出で判断できない時しか使われないので、その時だけ作る
+//---------------------------------------------------------------------
+static void LogoCalc_fast(LOGO_CALCREC *plogoc1, LOGO_CALCREC *plogoc2, LOGO_PARAMREC *plogop,
+						  const LOGO_THRESREC *plogot, const BYTE *data, int pitch){
+	LOGO_CALCREC   *plogoc[2] = { plogoc1, plogoc2 };
+	LOGO_VCCALCREC vc_rec[2];
+	LOGO_VCCALCREC *pvc[2] = { &vc_rec[0], &vc_rec[1] };
+	int i, j;
+
+	for(i=0; i<2; i++){
+		LogoCalc_clear( plogoc[i], plogot->num_fadein, plogot->num_fadeout, false );
+		LogoCalc_getdif_vccalc( pvc[i], plogoc[i], 0 );
+	}
+	LogoFast_edge( plogop->fast, plogop, plogot, data, pitch, plogoc, pvc );
+	plogoc1->total_dif = plogop->total_dif_c1;
+	plogoc2->total_dif = plogop->total_dif_c2;
+	for(i=0; i<2; i++){
+		LogoCalc_getdif_vcresult( plogoc[i], pvc[i] );
+		LogoCalc_summary( plogoc[i], plogop );
+		if (plogoc[i]->rank_unclear >= 3){		// LogoCalc_areasummaryの条件と同じ
+			for(j=0; j<LOGO_AREANUM; j++){
+				memset( &(plogoc[i]->area[j]), 0, offsetof(LOGO_CALCAREAREC, num_hista_off) );
+			}
+			LogoFast_area( plogop->fast, plogop, plogot, data, pitch, plogoc[i], i );
+		}
+		LogoCalc_areasummary( plogoc[i], plogot->thres_yedge, plogot->num_areaset );
+	}
+}
+
+
 //=====================================================================
 // Public関数：画像１枚に対するロゴ検出を行う
 // １枚の画像データのロゴ有無を取得
@@ -2709,8 +2761,13 @@ void LogoCalc(LOGO_DATASET *pl, const BYTE *data, int pitch, int nframe){
 	LOGO_FRAMEREC *plogof  = &(pl->framedat);
 	LOGO_THRESREC *plogot  = &(pl->thresdat);
 
-	LogoCalc_clear( plogoc1, plogot->num_fadein, plogot->num_fadeout );
-	LogoCalc_clear( plogoc2, plogot->num_fadein, plogot->num_fadeout );
+	if (plogop->fast != NULL){
+		LogoCalc_fast( plogoc1, plogoc2, plogop, plogot, data, pitch );
+		LogoCalc_savedata( plogof, plogoc1, plogoc2, nframe );
+		return;
+	}
+	LogoCalc_clear( plogoc1, plogot->num_fadein, plogot->num_fadeout, true );
+	LogoCalc_clear( plogoc2, plogot->num_fadein, plogot->num_fadeout, true );
 	LogoCalc_getdif( plogoc1, plogoc2, plogop, data, pitch,
 					 plogot->thres_ymax, plogot->thres_yedge,
 					 plogot->thres_ydif, plogot->thres_yoffedg);

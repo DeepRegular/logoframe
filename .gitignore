@@ -1,2 +1,6 @@
 *.dtvi
 *.dtvi.tmp
+/bin/
+/obj.*/
+*.o
+/src/logoframe

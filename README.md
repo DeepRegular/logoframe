@@ -17,6 +17,30 @@ LGDを用意していないチャンネルでは、チャンネル名を指定�
 [2]:https://github.com/sogaani/JoinLogoScp/tree/master/logoframe
 [3]:https://github.com/tobitti0/dtvindex
 
+## 高速化版について
+
+[tobitti0/logoframe](https://github.com/tobitti0/logoframe) 1.21 を 2026 年 12 月に改変した非公式版で、検出結果を変えずに解析を速くしている。
+64bit Windows 用の実行ファイルは [Releases](https://github.com/DeepRegular/logoframe/releases) にある。
+
+- ロゴの計算を AVX2 で処理する。AVX2 の無い CPU では元の処理を使う。
+- `-parallel N` を付けると、フレームを N 個の区間に分け、N 個のプロセスで同時に解析する。
+  `0` は CPU のスレッド数。指定しなければ従来どおり 1 プロセスで動く。
+
+```console
+logoframe input.avs -logo logo.lgd -oa output.txt -parallel 8
+```
+
+ロゴが 1 個の解析では、時間のほとんどを映像のデコードが占める。この場合に効くのは `-parallel` である。
+
+`-parallel` を使うときの注意点は次のとおり。
+
+- AVS に `Prefetch` があると、プロセスの数だけスレッドとメモリを使う。解析用の AVS からは外す。
+- 途中のフレームから読んでも同じフレームが返るソースフィルターが必要になる。
+- `-oa2` または `-channel` を指定すると、`-parallel` は無視される。
+
+配布している実行ファイルは AviSynth 入力専用で、dtvindex 経由の動画ファイル入力には対応しない。
+この実行ファイルは、Linux 上で `build-windows-cross.sh` を実行して作る。
+
 ## 使用方法
 
 `src`で`make`を実行すると、利用可能な入力機能を自動検出してビルドする。
@@ -144,6 +168,7 @@ logo/
 - Linux／AviSynth対応: [sogaani氏][1]
 - LGD生成の背景選別、画素回帰およびLGD形式: [MakKi氏のロゴ解析プラグイン][6]
 - AviSynth+対応、dtvindex経由の動画ファイル入力などの拡張: tobitti0
+- AVX2 による高速化、`-parallel`: DeepRegular
 
 [5]:https://github.com/yobibi
 [6]:https://github.com/makiuchi-d/delogo-aviutl

@@ -20,10 +20,13 @@
 #include "logo_generator.h"
 #include "logoset.h"
 #include "logoset_mul.h"
+#include "parallel.h"
 #include "video_source.h"
 
+#include <algorithm>
 #include <exception>
 #include <memory>
+#include <vector>
 
 #ifndef _WIN32
 #define stricmp strcasecmp
@@ -67,6 +70,8 @@ static bool option_needs_value(const char *option)
       !stricmp(option, "-seek") ||
       !stricmp(option, "-frames") ||
       !stricmp(option, "-csp") ||
+      !stricmp(option, "-parallel") ||
+      !stricmp(option, PARALLEL_WORKER_OPTION) ||
       !stricmp(option, "-channel") ||
       !stricmp(option, "-logo-dir") ||
       !stricmp(option, "-logo-area") ||
@@ -95,6 +100,8 @@ static bool is_general_option(const char *option)
       !stricmp(option, "-h") ||
       !stricmp(option, "-seek") ||
       !stricmp(option, "-frames") ||
+      !stricmp(option, "-parallel") ||
+      !stricmp(option, PARALLEL_WORKER_OPTION) ||
       !stricmp(option, "-csp");
 }
 
@@ -195,29 +202,16 @@ static int reload_logo_options(
   return set_managed_logo(logodata, managed_logo_path);
 }
 
-static DetectionResult detect_logo(
+static void calc_frames(
     MLOGO_DATASET *logodata,
     VideoSource &source,
-    int seek,
+    int start,
     int end,
+    int last,
     int height,
     int nodisp)
 {
-  DetectionResult result;
-  const InputVideoInfo &info = source.info();
-  result.setup_error = MultLogoSetup(logodata, info.num_frames);
-  if (result.setup_error != 0) {
-    return result;
-  }
-
-  if (nodisp == 0 && logodata->paramoff == 0) {
-    MultLogoDisplayParam(logodata);
-  }
-  if (nodisp == 0) {
-    fprintf(stderr, "Total logodata : %d\n", logodata->num_deflogo);
-    fprintf(stderr, "checking %6d/%d start.\n", seek, end - 1);
-  }
-  for (int frame_number = seek; frame_number < end; ++frame_number) {
+  for (int frame_number = start; frame_number < end; ++frame_number) {
     InputVideoFrame frame = source.read_frame(frame_number);
     MultLogoCalc(
         logodata,
@@ -233,8 +227,69 @@ static DetectionResult detect_logo(
           stderr,
           "checking %6d/%d ended.\n",
           frame_number,
-          end - 1);
+          last);
     }
+  }
+}
+
+static DetectionResult detect_logo(
+    MLOGO_DATASET *logodata,
+    VideoSource &source,
+    int seek,
+    int end,
+    int height,
+    int nodisp,
+    int parallel = 1,
+    int argc = 0,
+    const char *argv[] = NULL)
+{
+  DetectionResult result;
+  const InputVideoInfo &info = source.info();
+  result.setup_error = MultLogoSetup(logodata, info.num_frames);
+  if (result.setup_error != 0) {
+    return result;
+  }
+
+  if (nodisp == 0 && logodata->paramoff == 0) {
+    MultLogoDisplayParam(logodata);
+  }
+  if (nodisp == 0) {
+    fprintf(stderr, "Total logodata : %d\n", logodata->num_deflogo);
+    fprintf(stderr, "checking %6d/%d start.\n", seek, end - 1);
+  }
+
+  // 区間が短すぎると起動とシークの分だけ損をする
+  const int kMinFrames = 300;
+  const int frames = end - seek;
+  parallel = std::max(1, std::min(parallel, frames / kMinFrames));
+  WorkerPool pool;
+  std::vector<WorkerPool::Range> rest;
+  int first_end = end;
+  if (parallel > 1) {
+    if (nodisp == 0) {
+      fprintf(stderr, "parallel : %d processes\n", parallel);
+    }
+    first_end = seek + (int)((long long)frames / parallel);
+    for (int i = 1; i < parallel; ++i) {
+      WorkerPool::Range range;
+      range.start = seek + (int)((long long)frames * i / parallel);
+      range.end = seek + (int)((long long)frames * (i + 1) / parallel);
+      if (!pool.start(argc, argv, range.start, range.end)) {
+        rest.push_back(range);
+      }
+    }
+  }
+  calc_frames(logodata, source, seek, first_end, end - 1, height, nodisp);
+  const std::vector<WorkerPool::Range> failed = pool.collect(logodata);
+  rest.insert(rest.end(), failed.begin(), failed.end());
+  for (size_t i = 0; i < rest.size(); ++i) {
+    fprintf(
+        stderr,
+        "warning: worker for frames %d-%d failed; checking them here\n",
+        rest[i].start,
+        rest[i].end - 1);
+    calc_frames(
+        logodata, source, rest[i].start, rest[i].end, end - 1, height, nodisp);
   }
   if (nodisp == 0) {
     fprintf(stderr, "checking %6d/%d ended.\n", end - 1, end - 1);
@@ -282,6 +337,9 @@ int main(int argc, const char* argv[])
   int interlaced = 0;
   int tff = 0;
   int csp = CSP_I420;
+  int parallel = 1;
+  bool is_worker = false;
+  WorkerRange worker_range;
   bool explicit_logo = false;
   ManagedLogoOptions managed_logo;
   // logo data
@@ -331,6 +389,24 @@ int main(int argc, const char* argv[])
           return 2;
         }
         managed_logo.channel = strval;
+        ++i;
+        continue;
+      } else if (!stricmp(argv[i], "-parallel")) {
+        char *tail = NULL;
+        const long value = strval != NULL ? strtol(strval, &tail, 10) : -1;
+        if (value < 0 || value > 64 || tail == strval || *tail != 0) {
+          fprintf(stderr, "-parallel must be between 0 and 64\n");
+          return 2;
+        }
+        parallel = value > 0 ? (int)value : std::min(count_cpu_threads(), 64);
+        ++i;
+        continue;
+      } else if (!stricmp(argv[i], PARALLEL_WORKER_OPTION)) {
+        if (!parse_worker_range(strval, &worker_range)) {
+          fprintf(stderr, "%s is for internal use\n", argv[i]);
+          return 2;
+        }
+        is_worker = true;
         ++i;
         continue;
       } else if (!stricmp(argv[i], "-logo-dir")) {
@@ -457,6 +533,8 @@ int main(int argc, const char* argv[])
   if(usage || !infile){
     fprintf(stderr,
         "Usage: logoframe [options] input_video_or_avs [-logo data.lgd | -channel name] [-oa outa.txt] [-o out.avs]\n"
+        "  -parallel number          split the frames among this many processes [1]\n"
+        "                            (0: one per CPU thread)\n"
         "Managed logo options:\n"
         "  -channel name             use or generate the latest channel logo\n"
         "  -logo-dir directory       logo repository directory [logo]\n"
@@ -519,6 +597,25 @@ int main(int argc, const char* argv[])
     if(end <= seek || end > inf.num_frames)
       end = inf.num_frames;
 
+    if (is_worker) {
+      if (worker_range.end > end ||
+          MultLogoSetup(&logodata, inf.num_frames) != 0) {
+        MultLogoFree(&logodata);
+        return 1;
+      }
+      calc_frames(&logodata, *source, worker_range.start, worker_range.end,
+          worker_range.end - 1, inf.height, 1);
+      const bool sent = send_worker_result(&logodata, worker_range);
+      MultLogoFree(&logodata);
+      return sent ? 0 : 1;
+    }
+    if (parallel > 1 &&
+        (logodata.opt_ana2file != NULL || !managed_logo.channel.empty())) {
+      fprintf(stderr,
+          "Info: -parallel is ignored with -oa2 and -channel\n");
+      parallel = 1;
+    }
+
     bool loaded_existing_logo = false;
     std::string managed_logo_path;
     int managed_logo_version = 0;
@@ -559,7 +656,8 @@ int main(int argc, const char* argv[])
 
     //--------------- start logoframe from here ---------------
     DetectionResult detection = detect_logo(
-        &logodata, *source, seek, end, inf.height, nodisp);
+        &logodata, *source, seek, end, inf.height, nodisp,
+        parallel, argc, argv);
     if (detection.setup_error != 0) {
       retval = detection.setup_error == 3 ? 0 : 1;
       MultLogoFree(&logodata);
