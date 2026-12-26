@@ -167,8 +167,9 @@ logo/
 - オリジナルのlogoframeおよびロゴ検出処理: [Yobi氏][5]
 - Linux／AviSynth対応: [sogaani氏][1]
 - LGD生成の背景選別、画素回帰およびLGD形式: [MakKi氏のロゴ解析プラグイン][6]
-- AviSynth+対応、dtvindex経由の動画ファイル入力などの拡張: tobitti0
+- AviSynth+対応、dtvindex経由の動画ファイル入力などの拡張: [tobitti0氏][7]
 - AVX2 による高速化、`-parallel`: DeepRegular
 
 [5]:https://github.com/yobibi
 [6]:https://github.com/makiuchi-d/delogo-aviutl
+[7]:https://github.com/tobitti0
